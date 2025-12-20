@@ -13,22 +13,22 @@ func recomputeBoardHash(b *Board) uint64 {
 	if b.Wtomove {
 		hash ^= whiteToMoveZobristC
 	}
-	if b.whiteCanCastleKingside() {
+	if b.WhiteCanCastleKingside() {
 		hash ^= castleRightsZobristC[0]
 	}
-	if b.whiteCanCastleQueenside() {
+	if b.WhiteCanCastleQueenside() {
 		hash ^= castleRightsZobristC[1]
 	}
-	if b.blackCanCastleKingside() {
+	if b.BlackCanCastleKingside() {
 		hash ^= castleRightsZobristC[2]
 	}
-	if b.blackCanCastleQueenside() {
+	if b.BlackCanCastleQueenside() {
 		hash ^= castleRightsZobristC[3]
 	}
 	hash ^= uint64(b.enpassant)
 	for i := uint8(0); i < 64; i++ {
-		whitePiece, _ := determinePieceType(&(b.White), uint64(1)<<i)
-		blackPiece, _ := determinePieceType(&(b.Black), uint64(1)<<i)
+		whitePiece, _ := DeterminePieceType(&(b.White), uint64(1)<<i)
+		blackPiece, _ := DeterminePieceType(&(b.Black), uint64(1)<<i)
 		if whitePiece != Nothing {
 			hash ^= pieceSquareZobristC[whitePiece-1][i]
 		}
@@ -167,6 +167,166 @@ func algebraicToIndexFatal(alg string) uint8 {
 	return res
 }
 
+// Accepts a short algebraic notation chess move, and converts it to a Move
+// Ignores check/mate indicators (+/#), but supports captures (x) and promotions (=Q).
+// Example inputs: "e4", "Nf3", "Raxd1", "e8=Q+", "O-O", "O-O-O", "Qxe5#"
+func ShortAlgebraicToMove(salg string, board *Board) (Move, error) {
+
+	// Move format:
+	// [Type][from_file][from_rank][x][to_square][=Promotion][+#]
+
+	const (
+		CastlingKingside  = "O-O"
+		CastlingQueenside = "O-O-O"
+		Capture           = 'x'
+		NullMove          = Move(0)
+		Promotion         = '='
+		NotSet            = uint8(127)
+	)
+
+	var ourBB *Bitboards = &board.White
+	if !board.Wtomove {
+		ourBB = &board.Black
+	}
+
+	if salg == CastlingKingside || salg == CastlingQueenside {
+		// Castling, simply check king moves (optimized with 'kingCastlingMoves')
+		moves := make([]Move, 0, 2)
+		board.kingCastlingMoves(&moves)
+
+		for _, move := range moves {
+			if t, _ := DeterminePieceType(ourBB, uint64(1)<<move.From()); t == King {
+				fromFile := Square(move.From()).File()
+				toFile := Square(move.To()).File()
+				if salg == CastlingKingside && toFile > fromFile {
+					return move, nil
+				}
+				if salg == CastlingQueenside && toFile < fromFile {
+					return move, nil
+				}
+			}
+		}
+
+		return NullMove, fmt.Errorf("castling move not found: %s", salg)
+	}
+
+	// First letter is piece type (if absent, it's a pawn)
+	pieceType := Piece(Pawn)
+	switch salg[0] {
+	case 'N':
+		pieceType = Knight
+	case 'B':
+		pieceType = Bishop
+	case 'R':
+		pieceType = Rook
+	case 'Q':
+		pieceType = Queen
+	case 'K':
+		pieceType = King
+	}
+
+	from_file := NotSet
+	from_rank := NotSet
+	to_square := NotSet
+	is_capture := false
+	promotion := Piece(Nothing)
+	len := len(salg)
+
+	// Parse the move string
+	i := 0
+	if pieceType != Pawn {
+		i++
+	}
+
+	// Check for the first square
+	if i < len && salg[i] >= 'a' && salg[i] <= 'h' {
+		from_file = uint8(salg[i] - 'a')
+		i++
+	}
+	if i < len && salg[i] >= '1' && salg[i] <= '8' {
+		from_rank = uint8(salg[i] - '1')
+		i++
+	}
+
+	// Check for 'x' (capture)
+	if i < len && salg[i] == 'x' {
+		is_capture = true
+		i++
+	}
+
+	// Now the to_square (if present)
+	if i+1 < len && salg[i] >= 'a' && salg[i] <= 'h' && salg[i+1] >= '1' && salg[i+1] <= '8' {
+		v, err := AlgebraicToIndex(salg[i : i+2])
+		if err != nil {
+			return NullMove, fmt.Errorf("invalid to_square in move: %s", salg)
+		}
+		to_square = v
+		i += 2
+	} else {
+		// If there's no 'to_square' the 'from_square' is actually the 'to_square'
+		if from_file != NotSet && from_rank != NotSet {
+			to_square = from_rank*8 + from_file
+			from_file = NotSet
+			from_rank = NotSet
+		} else {
+			return NullMove, fmt.Errorf("incomplete to_square in move: %s", salg)
+		}
+	}
+
+	// Check for promotion
+	if i < len && salg[i] == Promotion {
+		i++
+		if i < len {
+			switch salg[i] {
+			case 'N':
+				promotion = Knight
+			case 'B':
+				promotion = Bishop
+			case 'R':
+				promotion = Rook
+			case 'Q':
+				promotion = Queen
+			default:
+				return NullMove, fmt.Errorf("unknown promotion piece in move: %s", salg)
+			}
+			i++
+		} else {
+			return NullMove, fmt.Errorf("missing promotion piece in move: %s", salg)
+		}
+	}
+
+	// Now find the move in the legal moves
+	for _, move := range board.GenerateLegalMoves() {
+		if move.To() == uint8(to_square) {
+
+			// Check capture
+			if IsCapture(move, board) != is_capture {
+				continue
+			}
+
+			t, _ := DeterminePieceType(ourBB, uint64(1)<<move.From())
+			if t == pieceType {
+				// Check from_file and from_rank if specified
+				if from_file != NotSet && Square(move.From()).File() != from_file {
+					continue
+				}
+				if from_rank != NotSet && Square(move.From()).Rank() != from_rank {
+					continue
+				}
+				// Check promotion
+				if promotion != Nothing {
+					if move.Promote() != promotion {
+						continue
+					}
+				}
+				return move, nil
+			}
+		}
+	}
+
+	return NullMove, fmt.Errorf("move not found: %s", salg)
+}
+
 // Accepts an algebraic notation chess square, and converts it to a square ID
 // as used by Dragontooth (in both the board and move types).
 func AlgebraicToIndex(alg string) (uint8, error) {
@@ -179,12 +339,67 @@ func AlgebraicToIndex(alg string) (uint8, error) {
 
 // Accepts a Dragontooth Square ID, and converts it to an algebraic square.
 func IndexToAlgebraic(id Square) string {
-	if id < 0 || id > 63 {
+	if id > 63 {
 		log.SetFlags(log.LstdFlags | log.Lshortfile)
 		log.Fatal("Could not parse index: ", id)
 	}
 	rune := rune((uint8(id) % 8) + 'a')
 	return fmt.Sprintf("%c", rune) + strconv.Itoa((int(id)/8)+1)
+}
+
+// Parses a string of space-separated moves, returning a slice of Move objects.
+// Example input: "e2e4 e7e5 g1f3"
+func ParseMoves(str string) ([]Move, error) {
+	strsplit := strings.Split(str, " ")
+	mvs := make([]Move, len(strsplit))
+	var e error
+	for i := range strsplit {
+		mvs[i], e = ParseMove(strsplit[i])
+		if e != nil {
+			break
+		}
+	}
+	return mvs, e
+}
+
+func _FromFen(fen string) (*Board, bool) {
+	board := ParseFen(fen)
+	return &board, board.ToFen() == fen
+}
+
+// An extended version of ParseFen that can also parse moves after the fen string
+//
+// Example input:
+//
+// "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 moves e2e4 e7e5 g1f3"
+//
+// Returns (*Board, true) on success, (nil, false) on failure
+func FromFen(fen string) (*Board, bool) {
+	// If fen contains 'moves' parse them properly
+	if bareFen, strmoves, ok := strings.Cut(fen, " moves "); ok && strmoves != "" {
+		mvs, err := ParseMoves(strmoves)
+
+		if err != nil {
+			return nil, false
+		}
+
+		b, ok := _FromFen(bareFen)
+		if !ok {
+			return nil, false
+		}
+
+		for i := range mvs {
+			// Maybe it should fail here, instead of silently stopping
+			if !b.IsLegal(mvs[i]) {
+				break
+			}
+			b.Make(mvs[i])
+		}
+
+		return b, true
+	} else {
+		return _FromFen(fen)
+	}
 }
 
 // Serializes a board position to a Fen string.
@@ -196,8 +411,7 @@ func (b *Board) ToFen() string {
 	for i := 63; i >= 0; i-- {
 		// Loop file A to H, within ranks 8 to 1
 		currIdx := (i/8)*8 + (7 - (i % 8))
-		var currMask uint64
-		currMask = 1 << uint64(currIdx)
+		currMask := uint64(1) << uint64(currIdx)
 
 		toprint := ""
 		if b.White.Pawns&currMask != 0 {
@@ -252,19 +466,19 @@ func (b *Board) ToFen() string {
 	}
 	position += " "
 	castleCount := 0
-	if b.whiteCanCastleKingside() {
+	if b.WhiteCanCastleKingside() {
 		position += "K"
 		castleCount++
 	}
-	if b.whiteCanCastleQueenside() {
+	if b.WhiteCanCastleQueenside() {
 		position += "Q"
 		castleCount++
 	}
-	if b.blackCanCastleKingside() {
+	if b.BlackCanCastleKingside() {
 		position += "k"
 		castleCount++
 	}
-	if b.blackCanCastleQueenside() {
+	if b.BlackCanCastleQueenside() {
 		position += "q"
 		castleCount++
 	}
@@ -368,5 +582,9 @@ func ParseFen(fen string) Board {
 		b.Fullmoveno = uint16(result)
 	}
 	b.hash = recomputeBoardHash(&b)
+
+	b.History = make([]History, 1, 32)
+	b.History[0].hashCurrent = b.hash
+	b.termination = TerminationNone
 	return b
 }

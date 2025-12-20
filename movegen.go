@@ -13,9 +13,38 @@ import (
 
 // The main API entrypoint. Generates all legal moves for a given board.
 func (b *Board) GenerateLegalMoves() []Move {
-	moves := make([]Move, 0, kDefaultMoveListLength)
-	// First, see if we are currently in check. If we are, invoke a special check-
-	// evasion move generator.
+	return b.GenerateMovesForPiece(Nothing)
+}
+
+// Returns the expected move list length for a given piece type.
+// Used in move generation to preallocate a slice of the right size.
+func (b *Board) getMoveListLength(piece Piece) int {
+	if piece == Nothing {
+		return kDefaultMoveListLength
+	}
+
+	switch piece {
+	case Pawn:
+		return 16
+	case Knight:
+		return 16
+	case Bishop:
+		return 26
+	case Rook:
+		return 28
+	case Queen:
+		return 27
+	case King:
+		return 9
+	default:
+		return kDefaultMoveListLength
+	}
+}
+
+// Generates moves for given piece type
+func (b *Board) GenerateMovesForPiece(piece Piece) []Move {
+	moves := make([]Move, 0, b.getMoveListLength(piece))
+
 	var kingLocation uint8
 	var ourPiecesPtr *Bitboards
 	if b.Wtomove { // assumes only one king
@@ -25,41 +54,79 @@ func (b *Board) GenerateLegalMoves() []Move {
 		kingLocation = uint8(bits.TrailingZeros64(b.Black.Kings))
 		ourPiecesPtr = &(b.Black)
 	}
-	kingAttackers, blockerDestinations := b.countAttacks(b.Wtomove, kingLocation, 2)
-	if kingAttackers >= 2 { // Under multiple attack, we must move the king.
-		b.kingPushes(&moves, ourPiecesPtr)
+
+	// If in check, only king moves are possible
+	kingAttackers, blockDest := b.CountAttacks(b.Wtomove, kingLocation, 2)
+	if kingAttackers >= 2 {
+		if piece == Nothing || piece == King {
+			b.kingPushes(&moves, ourPiecesPtr)
+		}
 		return moves
 	}
 
-	// Several move types can work in single check, but we must block the check
 	if kingAttackers == 1 {
-		// calculate pinned pieces
-		pinnedPieces := b.generatePinnedMoves(&moves, blockerDestinations)
+		pinnedPieces := b.generatePinnedMoves(&moves, blockDest)
 		nonpinnedPieces := ^pinnedPieces
-		// TODO
-		b.pawnPushes(&moves, nonpinnedPieces, blockerDestinations)
-		b.pawnCaptures(&moves, nonpinnedPieces, blockerDestinations)
-		b.knightMoves(&moves, nonpinnedPieces, blockerDestinations)
-		b.rookMoves(&moves, nonpinnedPieces, blockerDestinations)
-		b.bishopMoves(&moves, nonpinnedPieces, blockerDestinations)
-		b.queenMoves(&moves, nonpinnedPieces, blockerDestinations)
-		b.kingPushes(&moves, ourPiecesPtr)
+
+		if piece != Nothing {
+			switch piece {
+			case Pawn:
+				b.pawnPushes(&moves, nonpinnedPieces, blockDest)
+				b.pawnCaptures(&moves, nonpinnedPieces, blockDest)
+			case Knight:
+				b.knightMoves(&moves, nonpinnedPieces, blockDest)
+			case Rook:
+				b.rookMoves(&moves, nonpinnedPieces, blockDest)
+			case Bishop:
+				b.bishopMoves(&moves, nonpinnedPieces, blockDest)
+			case Queen:
+				b.queenMoves(&moves, nonpinnedPieces, blockDest)
+			case King:
+				b.kingPushes(&moves, ourPiecesPtr)
+			}
+		} else {
+			b.pawnPushes(&moves, nonpinnedPieces, blockDest)
+			b.pawnCaptures(&moves, nonpinnedPieces, blockDest)
+			b.knightMoves(&moves, nonpinnedPieces, blockDest)
+			b.rookMoves(&moves, nonpinnedPieces, blockDest)
+			b.bishopMoves(&moves, nonpinnedPieces, blockDest)
+			b.queenMoves(&moves, nonpinnedPieces, blockDest)
+			b.kingPushes(&moves, ourPiecesPtr)
+		}
+
 		return moves
 	}
 
-	// Then, calculate all the absolutely pinned pieces, and compute their moves.
-	// If we are in check, we can only move to squares that block the check.
 	pinnedPieces := b.generatePinnedMoves(&moves, everything)
 	nonpinnedPieces := ^pinnedPieces
 
-	// Finally, compute ordinary moves, ignoring absolutely pinned pieces on the board.
-	b.pawnPushes(&moves, nonpinnedPieces, everything)
-	b.pawnCaptures(&moves, nonpinnedPieces, everything)
-	b.knightMoves(&moves, nonpinnedPieces, everything)
-	b.rookMoves(&moves, nonpinnedPieces, everything)
-	b.bishopMoves(&moves, nonpinnedPieces, everything)
-	b.queenMoves(&moves, nonpinnedPieces, everything)
-	b.kingMoves(&moves)
+	if piece != Nothing {
+		switch piece {
+		case Pawn:
+			b.pawnPushes(&moves, nonpinnedPieces, everything)
+			b.pawnCaptures(&moves, nonpinnedPieces, everything)
+		case Knight:
+			b.knightMoves(&moves, nonpinnedPieces, everything)
+		case Rook:
+			b.rookMoves(&moves, nonpinnedPieces, everything)
+		case Bishop:
+			b.bishopMoves(&moves, nonpinnedPieces, everything)
+		case Queen:
+			b.queenMoves(&moves, nonpinnedPieces, everything)
+		case King:
+			b.kingMoves(&moves)
+		}
+	} else {
+		// Finally, compute ordinary moves, ignoring absolutely pinned pieces on the board.
+		b.pawnPushes(&moves, nonpinnedPieces, everything)
+		b.pawnCaptures(&moves, nonpinnedPieces, everything)
+		b.knightMoves(&moves, nonpinnedPieces, everything)
+		b.rookMoves(&moves, nonpinnedPieces, everything)
+		b.bishopMoves(&moves, nonpinnedPieces, everything)
+		b.queenMoves(&moves, nonpinnedPieces, everything)
+		b.kingMoves(&moves)
+	}
+
 	return moves
 }
 
@@ -173,6 +240,18 @@ func (b *Board) generatePinnedMoves(moveList *[]Move, allowDest uint64) uint64 {
 					}
 				}
 			}
+
+			// Fix for en-passant captures by pinned pawns
+			// https://github.com/dylhunn/dragontoothmg/pull/6
+			if b.enpassant > 0 && bishopTargets&(1<<b.enpassant) != 0 {
+				if (b.Wtomove && ((pinnedPieceIdx+9) == b.enpassant) || ((pinnedPieceIdx + 7) == b.enpassant)) ||
+					(!b.Wtomove && ((pinnedPieceIdx-9) == b.enpassant) || ((pinnedPieceIdx - 7) == b.enpassant)) {
+					var move Move
+					move.Setfrom(Square(pinnedPieceIdx)).Setto(Square(b.enpassant))
+					*moveList = append(*moveList, move)
+				}
+			}
+
 			continue
 		}
 		// If it's not a bishop or queen, it can't move
@@ -389,46 +468,55 @@ func (b *Board) kingPushes(moveList *[]Move, ptrToOurBitboards *Bitboards) {
 // Not thread-safe, since the king is removed from the board to compute
 // king-danger squares.
 func (b *Board) kingMoves(moveList *[]Move) {
+	var ptrToOurBitboards *Bitboards
+	if b.Wtomove {
+		ptrToOurBitboards = &(b.White)
+	} else {
+		ptrToOurBitboards = &(b.Black)
+	}
+
+	// castling
+	b.kingCastlingMoves(moveList)
+	// non-castling
+	b.kingPushes(moveList, ptrToOurBitboards)
+}
+
+// Generate only castling moves, if available.
+func (b *Board) kingCastlingMoves(moveList *[]Move) {
 	// castling
 	var ourKingLocation uint8
-	var canCastleQueenside, canCastleKingside bool
-	var ptrToOurBitboards *Bitboards
+	var CanCastleQueenside, CanCastleKingside bool
 	allPieces := b.White.All | b.Black.All
 	if b.Wtomove {
 		ourKingLocation = uint8(bits.TrailingZeros64(b.White.Kings))
-		ptrToOurBitboards = &(b.White)
 		// To castle, we must have rights and a clear path
 		kingsideClear := allPieces&((1<<5)|(1<<6)) == 0
 		queensideClear := allPieces&((1<<3)|(1<<2)|(1<<1)) == 0
 		// skip the king square, since this won't be called while in check
-		canCastleQueenside = b.whiteCanCastleQueenside() &&
-			queensideClear && !b.anyUnderDirectAttack(true, 2, 3)
-		canCastleKingside = b.whiteCanCastleKingside() &&
-			kingsideClear && !b.anyUnderDirectAttack(true, 5, 6)
+		CanCastleQueenside = b.WhiteCanCastleQueenside() &&
+			queensideClear && !b.AnyUnderDirectAttack(true, 2, 3)
+		CanCastleKingside = b.WhiteCanCastleKingside() &&
+			kingsideClear && !b.AnyUnderDirectAttack(true, 5, 6)
 	} else {
 		ourKingLocation = uint8(bits.TrailingZeros64(b.Black.Kings))
-		ptrToOurBitboards = &(b.Black)
 		kingsideClear := allPieces&((1<<61)|(1<<62)) == 0
 		queensideClear := allPieces&((1<<57)|(1<<58)|(1<<59)) == 0
 		// skip the king square, since this won't be called while in check
-		canCastleQueenside = b.blackCanCastleQueenside() &&
-			queensideClear && !b.anyUnderDirectAttack(false, 58, 59)
-		canCastleKingside = b.blackCanCastleKingside() &&
-			kingsideClear && !b.anyUnderDirectAttack(false, 61, 62)
+		CanCastleQueenside = b.BlackCanCastleQueenside() &&
+			queensideClear && !b.AnyUnderDirectAttack(false, 58, 59)
+		CanCastleKingside = b.BlackCanCastleKingside() &&
+			kingsideClear && !b.AnyUnderDirectAttack(false, 61, 62)
 	}
-	if canCastleKingside {
+	if CanCastleKingside {
 		var move Move
 		move.Setfrom(Square(ourKingLocation)).Setto(Square(ourKingLocation + 2))
 		*moveList = append(*moveList, move)
 	}
-	if canCastleQueenside {
+	if CanCastleQueenside {
 		var move Move
 		move.Setfrom(Square(ourKingLocation)).Setto(Square(ourKingLocation - 2))
 		*moveList = append(*moveList, move)
 	}
-
-	// non-castling
-	b.kingPushes(moveList, ptrToOurBitboards)
 }
 
 // Generate all rook moves using magic bitboards.
@@ -508,7 +596,7 @@ func genMovesFromTargets(moveList *[]Move, origin Square, targets uint64) {
 
 // Variadic function that returns whether any of the specified squares is being attacked
 // by the opponent. Potentially expensive.
-func (b *Board) anyUnderDirectAttack(byBlack bool, squares ...uint8) bool {
+func (b *Board) AnyUnderDirectAttack(byBlack bool, squares ...uint8) bool {
 	for _, v := range squares {
 		if b.UnderDirectAttack(byBlack, v) {
 			return true
@@ -525,13 +613,13 @@ func (b *Board) OurKingInCheck() bool {
 	} else {
 		origin = uint8(bits.TrailingZeros64(b.Black.Kings))
 	}
-	count, _ := b.countAttacks(byBlack, origin, 1)
+	count, _ := b.CountAttacks(byBlack, origin, 1)
 	return count >= 1
 }
 
 // Determine if a square is under attack. Potentially expensive.
 func (b *Board) UnderDirectAttack(byBlack bool, origin uint8) bool {
-	count, _ := b.countAttacks(byBlack, origin, 1)
+	count, _ := b.CountAttacks(byBlack, origin, 1)
 	return count >= 1
 }
 
@@ -539,7 +627,15 @@ func (b *Board) UnderDirectAttack(byBlack bool, origin uint8) bool {
 // Can be asked to abort early, when a certain number of attacks are found.
 // The found number might exceed the abortion threshold, since attacks are grouped.
 // Also returns the mask of attackers.
-func (b *Board) countAttacks(byBlack bool, origin uint8, abortEarly int) (int, uint64) {
+func (b *Board) UnderDirectAttackMulti(byBlack bool, origin uint8, abortEarly int) (int, uint64) {
+	return b.CountAttacks(byBlack, origin, abortEarly)
+}
+
+// Compute whether an individual square is under direct attack. Potentially expensive.
+// Can be asked to abort early, when a certain number of attacks are found.
+// The found number might exceed the abortion threshold, since attacks are grouped.
+// Also returns the mask of attackers.
+func (b *Board) CountAttacks(byBlack bool, origin uint8, abortEarly int) (int, uint64) {
 	numAttacks := 0
 	var blockerDestinations uint64 = 0
 	allPieces := b.White.All | b.Black.All

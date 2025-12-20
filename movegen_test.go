@@ -375,9 +375,9 @@ func TestOrthoPins(t *testing.T) {
 func TestCountAttacks(t *testing.T) {
 	b := ParseFen("3B4/8/1k4Rq/P1pP1P2/8/2p5/3K3r/1n2b3 w - c6 0 0")
 	b2 := ParseFen("3B4/8/1k4Rq/P1pP1P2/8/2p5/3K3r/1n2b3 b - - 0 0")
-	numAttacks, blockerDestinations := b.countAttacks(
+	numAttacks, blockerDestinations := b.CountAttacks(
 		true, algebraicToIndexFatal("d2"), 1000) // on white king
-	numAttacks2, blockerDestinations2 := b2.countAttacks(
+	numAttacks2, blockerDestinations2 := b2.CountAttacks(
 		false, algebraicToIndexFatal("b6"), 1000)
 	if numAttacks != 5 || numAttacks2 != 3 ||
 		blockerDestinations != 0x80402014F012 || blockerDestinations2 != 0x8047C0100000000 {
@@ -527,12 +527,19 @@ func TestLegalMoves(t *testing.T) {
 		"8/Pk6/8/8/8/8/6Kp/8 b - - 0 1":                                        11,
 		"n1n5/1Pk5/8/8/8/8/5Kp1/5N1N b - - 0 1":                                24,
 		"8/PPPk4/8/8/8/8/4Kppp/8 b - - 0 1":                                    18,
-		"n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1":                              24}
+		"n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1":                              24,
+		"rn1qk1nr/pb1pb1pp/p7/2pPpP2/8/6P1/PPP2PKP/RNBQ2NR w kq c6 0 9":        36, // pinned pawn ep capture
+		"5r2/8/5kp1/2p2p1p/1pPp1K2/pP1P4/P7/B7 b - c3 0 45":                    16, // pinned pawn ep capture
+		"1nbqkbnr/pp1ppppp/8/rPp2K2/8/8/PP1PPPPP/RNBQ1BNR w - c6 0 1":          28, // pinned pawn ep capture
+	}
 	for k, v := range positions {
 		b := ParseFen(k)
 		fenbefore := b.ToFen()
 		moves := b.GenerateLegalMoves()
 		fenafter := b.ToFen()
+		if fenbefore != k {
+			t.Fatalf("FEN parsing/serialization failed. Expected %q but got %q", k, fenbefore)
+		}
 		if fenbefore != fenafter {
 			t.Error("Move generation corrupted board state. Before:\n", fenbefore, "\nAfter:\n", fenafter)
 		}

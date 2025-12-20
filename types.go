@@ -1,5 +1,11 @@
 package dragontoothmg
 
+import (
+	"math/bits"
+	"slices"
+	"strings"
+)
+
 // Each bitboard shall use little-endian rank-file mapping:
 // 56  57  58  59  60  61  62  63
 // 48  49  50  51  52  53  54  55
@@ -23,6 +29,69 @@ type Board struct {
 	White         Bitboards
 	Black         Bitboards
 	hash          uint64
+
+	// Contains main line of the game, with additional
+	History     []History
+	termination Termination
+}
+
+type Termination uint16
+
+const (
+	TerminationNone                 = 0
+	TerminationCheckmate            = 1
+	TerminationStalemate            = 2
+	TerminationFiftyMovesRule       = 4
+	TerminationInsufficientMaterial = 8
+	TerminationRepetition           = 16
+)
+
+func (t Termination) String() string {
+
+	if t == TerminationNone {
+		return "TerminationNone"
+	}
+
+	termination := strings.Builder{}
+	if t&TerminationCheckmate != 0 {
+		termination.WriteString("TerminationCheckmate|")
+	}
+	if t&TerminationStalemate != 0 {
+		termination.WriteString("TerminationStalemate|")
+	}
+	if t&TerminationFiftyMovesRule != 0 {
+		termination.WriteString("TerminationFiftyMovesRule|")
+	}
+	if t&TerminationInsufficientMaterial != 0 {
+		termination.WriteString("TerminationInsufficientMaterial|")
+	}
+
+	s := termination.String()
+	return s[:len(s)-1]
+}
+
+// Internal structure to store history for undoing moves and detecting repetitions
+type History struct {
+	// Stores the hash before making the move with Make() (so that Undo() can restore it)
+	hashBefore uint64
+	// Stores the hash after making the move with Make() (so that IsRepetition can work)
+	hashCurrent uint64
+
+	// fields captured by original closure, many are probably redundant
+	resetHalfmoveClockFrom                                                   int     // required
+	oldRookLoc, newRookLoc                                                   uint8   // not req
+	flippedKsCastle, flippedQsCastle, flippedOppKsCastle, flippedOppQsCastle bool    // not req
+	capturedBitboard                                                         *uint64 // required but may be converted to uint8 square
+	Move                                                                     Move    // required
+	oldEpCaptureSquare                                                       uint8   // not req
+	castleStatus                                                             int
+	capturedPieceType                                                        Piece // required
+}
+
+// Create a new board in the starting position.
+func NewBoard() *Board {
+	b := ParseFen(Startpos)
+	return &b
 }
 
 // Return the Zobrist hash value for the board.
@@ -34,6 +103,137 @@ func (b *Board) Hash() uint64 {
 	return b.hash
 }
 
+// Returns true if the given move is legal in the current position.
+func (b *Board) IsLegal(m Move) bool {
+	return slices.Contains(b.GenerateLegalMoves(), m)
+}
+
+// Returns pre-calculated termination reason, use 'IsTerminated' to
+// calculate it
+func (b *Board) Termination() Termination {
+	return b.termination
+}
+
+// Calculates whether the game is terminated by any of the rules:
+//
+// - Checkmate
+//
+// - Stalemate
+//
+// - Fifty-move rule
+//
+// - Threefold repetition
+//
+// - Insufficient material
+//
+// The parameter 'moveCount' is the number of legal moves in the current position,
+// which can be obtained by calling 'GenerateLegalMoves()' and taking the length of the result.
+// To get a more verbose termination reason, call 'Termination()' after this function.
+func (b *Board) IsTerminated(moveCount int) bool {
+	if b.Halfmoveclock >= 100 {
+		b.termination |= TerminationFiftyMovesRule
+	}
+
+	if moveCount == 0 {
+		if b.OurKingInCheck() {
+			b.termination |= TerminationCheckmate
+		} else {
+			b.termination |= TerminationStalemate
+		}
+	}
+
+	return b.termination != TerminationNone || b.IsRepetition(3) || b.IsInsufficientMaterial()
+}
+
+// Returns true if the current position has occurred 'nTimes' times (or more) in the game history
+func (b *Board) IsRepetition(nTimes int) bool {
+	count := 0
+	h := b.Hash()
+	for i := len(b.History) - 1; i >= 0 && count < 3; i -= 2 {
+		if b.History[i].hashCurrent == h {
+			count++
+		}
+	}
+
+	if count >= nTimes {
+		b.termination |= TerminationRepetition
+		return true
+	}
+
+	return false
+}
+
+// Source https://www.chessprogramming.org/Material#InsufficientMaterial
+// According to FIDE: KB vs K is a draw, as is KN vs K and KNN vs K
+func (b *Board) IsInsufficientMaterial() bool {
+
+	// If there are still rooks, queens or pawns on the board, the
+	// game isn't terminated yet
+	if (b.White.Queens|b.White.Rooks|b.White.Pawns) != 0 ||
+		(b.Black.Queens|b.Black.Rooks|b.Black.Pawns) != 0 {
+		return false
+	}
+
+	// King vs king
+	if b.White.All == b.White.Kings && b.Black.All == b.Black.Kings {
+		b.termination |= TerminationInsufficientMaterial
+		return true
+	}
+
+	// King and bishop vs king
+	if (b.White.All == (b.White.Kings|b.White.Bishops) && b.Black.All == b.Black.Kings) ||
+		(b.Black.All == (b.Black.Kings|b.Black.Bishops) && b.White.All == b.White.Kings) {
+		b.termination |= TerminationInsufficientMaterial
+		return true
+	}
+
+	// King and knight vs king
+	if (b.White.All == (b.White.Kings|b.White.Knights) && b.Black.All == b.Black.Kings) ||
+		(b.Black.All == (b.Black.Kings|b.Black.Knights) && b.White.All == b.White.Kings) {
+		b.termination |= TerminationInsufficientMaterial
+		return true
+	}
+
+	// Only 1 bishop each, and they are on the same color
+	if b.White.Bishops != 0 && b.Black.Bishops != 0 &&
+		(b.White.Bishops&(b.White.Bishops-1)) == 0 && // only 1 bishop
+		(b.Black.Bishops&(b.Black.Bishops-1)) == 0 &&
+		((b.White.All == (b.White.Kings | b.White.Bishops)) &&
+			(b.Black.All == (b.Black.Kings | b.Black.Bishops))) {
+		// Get the coordinates of the bishops
+		wBishopSquare := Square(bits.TrailingZeros64(b.White.Bishops))
+		bBishopSquare := Square(bits.TrailingZeros64(b.Black.Bishops))
+
+		// Check if they are on the same color
+		if (wBishopSquare.Rank()+wBishopSquare.File())%2 == (bBishopSquare.Rank()+bBishopSquare.File())%2 {
+			b.termination |= TerminationInsufficientMaterial
+			return true
+		}
+	}
+
+	return false
+}
+
+// Returns a deep copy of the board, including its history.
+func (b Board) Clone() *Board {
+	history := make([]History, len(b.History))
+	copy(history, b.History)
+	return &Board{
+		Wtomove:       b.Wtomove,
+		enpassant:     b.enpassant,
+		castlerights:  b.castlerights,
+		Halfmoveclock: b.Halfmoveclock,
+		Fullmoveno:    b.Fullmoveno,
+		White:         b.White,
+		Black:         b.Black,
+		hash:          b.hash,
+
+		// Added
+		History:     history,
+		termination: b.termination,
+	}
+}
+
 // Castle rights helpers. Data stored inside, from LSB:
 // 1 bit: White castle queenside
 // 1 bit: White castle kingside
@@ -43,44 +243,44 @@ func (b *Board) Hash() uint64 {
 // castling is actually possible.
 
 // Castling helper functions for all 16 possible scenarios
-func (b *Board) whiteCanCastleQueenside() bool {
+func (b *Board) WhiteCanCastleQueenside() bool {
 	return b.castlerights&1 == 1
 }
-func (b *Board) whiteCanCastleKingside() bool {
+func (b *Board) WhiteCanCastleKingside() bool {
 	return (b.castlerights&0x2)>>1 == 1
 }
-func (b *Board) blackCanCastleQueenside() bool {
+func (b *Board) BlackCanCastleQueenside() bool {
 	return (b.castlerights&0x4)>>2 == 1
 }
-func (b *Board) blackCanCastleKingside() bool {
+func (b *Board) BlackCanCastleKingside() bool {
 	return (b.castlerights&0x8)>>3 == 1
 }
-func (b *Board) canCastleQueenside() bool {
+func (b *Board) CanCastleQueenside() bool {
 	if b.Wtomove {
-		return b.whiteCanCastleQueenside()
+		return b.WhiteCanCastleQueenside()
 	} else {
-		return b.blackCanCastleQueenside()
+		return b.BlackCanCastleQueenside()
 	}
 }
-func (b *Board) canCastleKingside() bool {
+func (b *Board) CanCastleKingside() bool {
 	if b.Wtomove {
-		return b.whiteCanCastleKingside()
+		return b.WhiteCanCastleKingside()
 	} else {
-		return b.blackCanCastleKingside()
+		return b.BlackCanCastleKingside()
 	}
 }
-func (b *Board) oppCanCastleQueenside() bool {
+func (b *Board) OppCanCastleQueenside() bool {
 	if b.Wtomove {
-		return b.blackCanCastleQueenside()
+		return b.BlackCanCastleQueenside()
 	} else {
-		return b.whiteCanCastleQueenside()
+		return b.WhiteCanCastleQueenside()
 	}
 }
-func (b *Board) oppCanCastleKingside() bool {
+func (b *Board) OppCanCastleKingside() bool {
 	if b.Wtomove {
-		return b.blackCanCastleKingside()
+		return b.BlackCanCastleKingside()
 	} else {
-		return b.whiteCanCastleKingside()
+		return b.WhiteCanCastleKingside()
 	}
 }
 func (b *Board) flipWhiteQueensideCastle() {
@@ -193,6 +393,16 @@ func (m *Move) String() string {
 
 // Square index values from 0-63.
 type Square uint8
+
+// Returns the rank (0-7) of the square.
+func (s Square) Rank() uint8 {
+	return uint8(s >> 3)
+}
+
+// Returns the file (0-7) of the square.
+func (s Square) File() uint8 {
+	return uint8(s & 7)
+}
 
 // Piece types; valid in range 0-6, as indicated by the constants for each piece.
 type Piece uint8
